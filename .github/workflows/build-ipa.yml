@@ -67,7 +67,7 @@ jobs:
                       if l.strip() and not l.strip().startswith("locate them"): sk=False
                       if "locate them" not in l: nl.append(l)
               if ch: open(p, "w").writelines(nl)
-          for p in glob.glob("**/DmGamepad.m", recursive=True): open(p, "w").write(re.sub(r"^.*deviceMotionBody.*$", r"//\g<0>", open(p).read(), flags=re.M))
+          for p in glob.glob("**/DmGamepad.m", recursive=True): open(p, "w").write(open(p).read().replace("deviceMotionBody", "self"))
           for p in glob.glob("**/front_ios.m", recursive=True):
               tx = open(p).read(); pos = tx.find("This device is not supported")
               while pos != -1:
