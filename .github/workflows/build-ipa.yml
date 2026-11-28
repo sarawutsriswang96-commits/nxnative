@@ -34,7 +34,9 @@ jobs:
 
       - name: Download Software BC1-BC7 Decoder
         run: |
-          curl -fL "https://githubusercontent.com" -o bcdec.h
+          git clone --depth 1 https://github.com bcdec_repo
+          cp bcdec_repo/bcdec.h bcdec.h
+          ls -lh bcdec.h
 
       - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
