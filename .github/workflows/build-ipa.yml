@@ -37,7 +37,7 @@ jobs:
           cat << 'EOF' > patch_all.py
           import glob, re
 
-          # 1. Metal 4 patch
+          # 1. Metal 4 & A13 GPU family patch in nvn_mtl.m
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
               with open(path, "r") as f:
                   code = f.read()
@@ -45,9 +45,10 @@ jobs:
               code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
+              code = re.sub(r"MTLGPUFamilyApple[6-9]", "MTLGPUFamilyApple5", code)
               with open(path, "w") as f:
                   f.write(code)
-              print("Patched Metal 4:", path)
+              print("Patched Metal 4 & Apple5:", path)
 
           # 2. UE5 shader_split patch
           for path in glob.glob("**/shader_split.py", recursive=True):
@@ -124,19 +125,39 @@ jobs:
                   f.write(gcode)
               print("Patched DmGamepad.m:", path)
 
-          # 5. Direct bypass inside front_ios.m at "This device is not supported."
-          for path in glob.glob("**/front_ios.m", recursive=True):
-              with open(path, "r") as f:
-                  text = f.read()
-              # แทนที่การเรียกเช็ก BC ใน front_ios.m ทุกจุด (ทั้ง dot notation และ bracket notation)
-              text = re.sub(r"\.supportsBCTextureCompression\b", ".supportsFamily:MTLGPUFamilyApple5", text)
-              text = re.sub(r"\bsupportsBCTextureCompression\b", "supportsFamily:MTLGPUFamilyApple5", text)
-              # บังคับเปิด DM_PROF_TEX_BC_CPU=1 ที่หัวไฟล์ front_ios.m ด้วย constructor
-              header_inject = '__attribute__((constructor)) static void force_a13_bc(void) { setenv("DM_PROF_TEX_BC_CPU", "1", 1); }\n'
-              text = header_inject + text
-              with open(path, "w") as f:
-                  f.write(text)
-              print("Forced A13 constructor & Apple5 in:", path)
+          # 5. Bypass ALL unsupported checks across all C/ObjC/Swift/Python files
+          for path in glob.glob("**/*", recursive=True):
+              if path == "patch_all.py" or not path.endswith((".m", ".mm", ".h", ".c", ".cpp", ".swift")):
+                  continue
+              try:
+                  with open(path, "r", errors="ignore") as f:
+                      text = f.read()
+              except Exception:
+                  continue
+              orig = text
+              text = re.sub(r"MTLGPUFamilyApple[6-9]", "MTLGPUFamilyApple5", text)
+              # หาทุกจุดที่มีข้อความ "This device is not supported" แล้วพิมพ์โค้ด 15 บรรทัดก่อนหน้าออกมาให้เห็นใน Log
+              if "This device is not supported" in text:
+                  print("=== UNSUPPORTED CHECK FOUND IN:", path, "===")
+                  lines = text.splitlines()
+                  for i, l in enumerate(lines):
+                      if "This device is not supported" in l:
+                          for j in range(max(0, i - 15), min(len(lines), i + 5)):
+                              print(j + 1, lines[j])
+                  # ปิดเงื่อนไข if ที่ครอบบล็อกนี้
+                  pos = text.find("This device is not supported")
+                  while pos != -1:
+                      before = text[:pos]
+                      if_idx = max(before.rfind("if ("), before.rfind("if("))
+                      if if_idx != -1:
+                          brace_idx = text.find("{", if_idx)
+                          if brace_idx != -1 and brace_idx < pos:
+                              text = text[:if_idx] + "if (0) " + text[brace_idx:]
+                              print("Disabled if-block in:", path)
+                      pos = text.find("This device is not supported", pos + 30)
+              if text != orig:
+                  with open(path, "w") as f:
+                      f.write(text)
           EOF
           python3 patch_all.py
 
@@ -198,6 +219,6 @@ jobs:
           TAG="build-${{ github.run_number }}"
           FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
           if [ -n "$FILES" ]; then
-            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Constructor Forced)"
+            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Fully Bypassed)"
             echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
           fi
