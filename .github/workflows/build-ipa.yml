@@ -37,7 +37,7 @@ jobs:
           cat << 'EOF' > patch_all.py
           import glob, re
 
-          # 1. Metal 4 & A13 GPU family patch in nvn_mtl.m
+          # 1. Metal 4 & A13 CPU BC Texture fallback in nvn_mtl.m
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
               with open(path, "r") as f:
                   code = f.read()
@@ -45,10 +45,11 @@ jobs:
               code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
-              code = re.sub(r"MTLGPUFamilyApple[6-9]", "MTLGPUFamilyApple5", code)
+              # บังคับเปิดใช้ CPU BC Texture Decompression ใน nvn_mtl.m
+              code = code.replace('getenv("DM_PROF_TEX_BC_CPU")', '"1"')
               with open(path, "w") as f:
                   f.write(code)
-              print("Patched Metal 4 & Apple5:", path)
+              print("Patched Metal 4 & CPU BC Texture:", path)
 
           # 2. UE5 shader_split patch
           for path in glob.glob("**/shader_split.py", recursive=True):
@@ -125,7 +126,7 @@ jobs:
                   f.write(gcode)
               print("Patched DmGamepad.m:", path)
 
-          # 5. Bypass ALL unsupported checks across all C/ObjC/Swift/Python files
+          # 5. Bypass unsupported check & force DM_PROF_TEX_BC_CPU=1 at app launch
           for path in glob.glob("**/*", recursive=True):
               if path == "patch_all.py" or not path.endswith((".m", ".mm", ".h", ".c", ".cpp", ".swift")):
                   continue
@@ -135,16 +136,9 @@ jobs:
               except Exception:
                   continue
               orig = text
-              text = re.sub(r"MTLGPUFamilyApple[6-9]", "MTLGPUFamilyApple5", text)
-              # หาทุกจุดที่มีข้อความ "This device is not supported" แล้วพิมพ์โค้ด 15 บรรทัดก่อนหน้าออกมาให้เห็นใน Log
+              if "DM_PROF_TEX_BC_CPU" in text and path != "patch_all.py":
+                  text = text.replace('getenv("DM_PROF_TEX_BC_CPU")', '"1"')
               if "This device is not supported" in text:
-                  print("=== UNSUPPORTED CHECK FOUND IN:", path, "===")
-                  lines = text.splitlines()
-                  for i, l in enumerate(lines):
-                      if "This device is not supported" in l:
-                          for j in range(max(0, i - 15), min(len(lines), i + 5)):
-                              print(j + 1, lines[j])
-                  # ปิดเงื่อนไข if ที่ครอบบล็อกนี้
                   pos = text.find("This device is not supported")
                   while pos != -1:
                       before = text[:pos]
@@ -155,6 +149,9 @@ jobs:
                               text = text[:if_idx] + "if (0) " + text[brace_idx:]
                               print("Disabled if-block in:", path)
                       pos = text.find("This device is not supported", pos + 30)
+              if "front_ios.m" in path:
+                  inject = '#include <stdlib.h>\n__attribute__((constructor)) static void init_a13_env(void) { setenv("DM_PROF_TEX_BC_CPU", "1", 1); setenv("DM_ALLOW_OTHER_METAL", "1", 1); }\n'
+                  text = inject + text
               if text != orig:
                   with open(path, "w") as f:
                       f.write(text)
@@ -193,6 +190,7 @@ jobs:
       - name: Configure A13 Older Device Mode
         run: |
           echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
+          echo "DM_ALLOW_OTHER_METAL=1" >> work/env.txt
 
       - name: Build Unsigned IPA and Separate RomFS
         run: |
@@ -219,6 +217,6 @@ jobs:
           TAG="build-${{ github.run_number }}"
           FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
           if [ -n "$FILES" ]; then
-            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Fully Bypassed)"
+            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 CPU BC Texture Enabled)"
             echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
           fi
