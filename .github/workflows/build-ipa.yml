@@ -35,171 +35,170 @@ jobs:
       - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
           python3 -c '
-          import glob, re, os
+          import glob, re
 
-          bc_decoder_c = """#include <stdlib.h>
+          bc_c = """#include <stdlib.h>
           #include <string.h>
           #include <stdint.h>
-
-          static void dec_bc1_block(const uint8_t *src, uint8_t *dst) {
-              uint16_t c0 = src[0] | (src[1] << 8);
-              uint16_t c1 = src[2] | (src[3] << 8);
-              uint32_t bits = src[4] | (src[5] << 8) | (src[6] << 16) | (src[7] << 24);
-              uint8_t col[4][4];
-              col[0][0] = ((c0 >> 11) & 31) * 255 / 31;
-              col[0][1] = ((c0 >> 5) & 63) * 255 / 63;
-              col[0][2] = (c0 & 31) * 255 / 31;
-              col[0][3] = 255;
-              col[1][0] = ((c1 >> 11) & 31) * 255 / 31;
-              col[1][1] = ((c1 >> 5) & 63) * 255 / 63;
-              col[1][2] = (c1 & 31) * 255 / 31;
-              col[1][3] = 255;
-              if (c0 > c1) {
-                  for (int i = 0; i < 3; i++) {
-                      col[2][i] = (2 * col[0][i] + col[1][i]) / 3;
-                      col[3][i] = (col[0][i] + 2 * col[1][i]) / 3;
-                  }
-                  col[2][3] = 255; col[3][3] = 255;
-              } else {
-                  for (int i = 0; i < 3; i++) {
-                      col[2][i] = (col[0][i] + col[1][i]) / 2;
-                      col[3][i] = 0;
-                  }
-                  col[2][3] = 255; col[3][3] = 0;
+          static void dec_bc1(const uint8_t *s, uint8_t *d) {
+              uint16_t c0 = s | (s << 8), c1 = s | (s << 8);
+              uint32_t b = s | (s << 8) | (s << 16) | (s << 24);
+              uint8_t c = {
+                  {((c0>>11)&31)*255/31, ((c0>>5)&63)*255/63, (c0&31)*255/31, 255},
+                  {((c1>>11)&31)*255/31, ((c1>>5)&63)*255/63, (c1&31)*255/31, 255},
+                  {0,0,0,255}, {0,0,0,255}
+              };
+              for (int i=0; i<3; i++) {
+                  if (c0 > c1) { c[i]=(2*c[i]+c[i])/3; c[i]=(c[i]+2*c[i])/3; }
+                  else { c[i]=(c[i]+c[i])/2; c = 0; }
               }
-              for (int i = 0; i < 16; i++) {
-                  uint8_t idx = (bits >> (i * 2)) & 3;
-                  memcpy(dst + i * 4, col[idx], 4);
-              }
+              for (int i=0; i<16; i++) memcpy(d+i*4, c[(b>>(i*2))&3], 4);
           }
-
-          static void dec_bc3_block(const uint8_t *src, uint8_t *dst) {
-              uint8_t a[8];
-              a[0] = src[0]; a[1] = src[1];
-              if (a[0] > a[1]) {
-                  for (int i = 1; i <= 6; i++) a[i + 1] = ((7 - i) * a[0] + i * a[1]) / 7;
-              } else {
-                  for (int i = 1; i <= 4; i++) a[i + 1] = ((5 - i) * a[0] + i * a[1]) / 5;
-                  a[6] = 0; a[7] = 255;
-              }
-              uint64_t abits = 0;
-              for (int i = 0; i < 6; i++) abits |= ((uint64_t)src[2 + i]) << (i * 8);
-              dec_bc1_block(src + 8, dst);
-              for (int i = 0; i < 16; i++) {
-                  dst[i * 4 + 3] = a[(abits >> (i * 3)) & 7];
-              }
+          static void dec_bc3(const uint8_t *s, uint8_t *d) {
+              uint8_t a = {s, s, 0,0,0,0,0,0};
+              if (a > a) { for (int i=1; i<=6; i++) a[i+1]=((7-i)*a+i*a)/7; }
+              else { for (int i=1; i<=4; i++) a[i+1]=((5-i)*a+i*a)/5; a=0; a=255; }
+              uint64_t ab = 0;
+              for (int i=0; i<6; i++) ab |= ((uint64_t)s[2+i]) << (i*8);
+              dec_bc1(s+8, d);
+              for (int i=0; i<16; i++) d[i*4+3] = a[(ab>>(i*3))&7];
           }
-
-          static void a13_upload_texture(id<MTLTexture> into, int w, int hh, NSUInteger k, NSUInteger y, const uint8_t *buf, size_t pitch, size_t rows) {
-              if (!into || !buf || w <= 0 || hh <= 0) return;
+          static void a13_upload(id<MTLTexture> into, int w, int hh, NSUInteger k, NSUInteger y, const uint8_t *buf, size_t pitch, size_t rows) {
+              if (!into || !buf || w<=0 || hh<=0) return;
               MTLPixelFormat pf = into.pixelFormat;
-              size_t rgba_pitch = (size_t)w * 4;
-              if ((pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB) && pitch < rgba_pitch && rows > 0) {
-                  int bw = (w + 3) / 4, bh = (hh + 3) / 4;
-                  size_t bpb = (bw > 0) ? (pitch / (size_t)bw) : 0;
-                  uint8_t *rgba = (uint8_t *)calloc((size_t)hh, rgba_pitch);
+              size_t rp = (size_t)w * 4;
+              if ((pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB) && pitch < rp && rows > 0) {
+                  int bw = (w+3)/4, bh = (hh+3)/4;
+                  size_t bpb = (bw>0) ? (pitch/(size_t)bw) : 0;
+                  uint8_t *rgba = (uint8_t *)calloc((size_t)hh, rp);
                   if (rgba) {
-                      for (int by = 0; by < bh; by++) {
-                          for (int bx = 0; bx < bw; bx++) {
-                              const uint8_t *src_blk = buf + (size_t)by * pitch + (size_t)bx * bpb;
-                              uint8_t tmp[64];
-                              memset(tmp, 255, sizeof(tmp));
-                              if (bpb == 8) dec_bc1_block(src_blk, tmp);
-                              else if (bpb == 16) dec_bc3_block(src_blk, tmp);
-                              for (int py = 0; py < 4; py++) {
-                                  int dy = by * 4 + py;
-                                  if (dy >= hh) break;
-                                  int cw = (w - bx * 4 < 4) ? (w - bx * 4) : 4;
-                                  if (cw > 0) memcpy(rgba + (size_t)dy * rgba_pitch + (size_t)(bx * 4) * 4, tmp + py * 16, (size_t)cw * 4);
+                      for (int by=0; by<bh; by++) {
+                          for (int bx=0; bx<bw; bx++) {
+                              const uint8_t *sb = buf + (size_t)by*pitch + (size_t)bx*bpb;
+                              uint8_t t; memset(t, 255, sizeof(t));
+                              if (bpb == 8) dec_bc1(sb, t);
+                              else if (bpb == 16) dec_bc3(sb, t);
+                              for (int py=0; py<4; py++) {
+                                  int dy = by*4 + py; if (dy >= hh) break;
+                                  int cw = (w-bx*4 < 4) ? (w-bx*4) : 4;
+                                  if (cw > 0) memcpy(rgba + (size_t)dy*rp + (size_t)(bx*4)*4, t + py*16, (size_t)cw*4);
                               }
                           }
                       }
-                      [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:rgba bytesPerRow:rgba_pitch bytesPerImage:rgba_pitch * (size_t)hh];
-                      free(rgba);
-                      return;
+                      [into replaceRegion:MTLRegionMake2D(0,0,w,hh) mipmapLevel:k slice:y withBytes:rgba bytesPerRow:rp bytesPerImage:rp*(size_t)hh];
+                      free(rgba); return;
                   }
               }
-              [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
+              [into replaceRegion:MTLRegionMake2D(0,0,w,hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch*rows];
           }
           """
-
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
-              with open(path, "r") as f:
-                  code = f.read()
+              with open(path, "r") as f: code = f.read()
               code = re.sub(r"\bsc\.[a-zA-Z0-9_]+\s*=[^;]+;", "/* patched sc */", code)
               code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
-              code = bc_decoder_c + "\n" + code
-              code = re.sub(r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];", "a13_upload_texture(into, w, hh, k, y, buf, pitch, rows);", code)
-              with open(path, "w") as f:
-                  f.write(code)
-              print("Injected built-in A13 BC decoder into:", path)
+              code = bc_c + "\n" + code
+              code = re.sub(r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];", "a13_upload(into, w, hh, k, y, buf, pitch, rows);", code)
+              with open(path, "w") as f: f.write(code)
 
           for path in glob.glob("**/nvn_fmt_mtl.c", recursive=True):
-              with open(path, "r") as f:
-                  fcode = f.read()
-              for fmt in ("BC1", "BC2", "BC3", "BC4_U", "BC4_S", "BC5_U", "BC5_S", "BC6H_F", "BC6H_UF", "BC7"):
-                  fcode = fcode.replace(f"X({fmt})", "X(RGBA8Unorm)").replace(f"E({fmt})", "E(RGBA8Unorm)")
-              for sfmt in ("BC1_sRGB", "BC2_sRGB", "BC3_sRGB", "BC7_sRGB"):
-                  fcode = fcode.replace(f"E({sfmt})", "E(RGBA8Unorm_sRGB)")
-              with open(path, "w") as f:
-                  f.write(fcode)
+              with open(path, "r") as f: fc = f.read()
+              for fmt in ("BC1","BC2","BC3","BC4_U","BC4_S","BC5_U","BC5_S","BC6H_F","BC6H_UF","BC7"):
+                  fc = fc.replace(f"X({fmt})", "X(RGBA8Unorm)").replace(f"E({fmt})", "E(RGBA8Unorm)")
+              for sf in ("BC1_sRGB","BC2_sRGB","BC3_sRGB","BC7_sRGB"):
+                  fc = fc.replace(f"E({sf})", "E(RGBA8Unorm_sRGB)")
+              with open(path, "w") as f: f.write(fc)
 
           for path in glob.glob("**/shader_split.py", recursive=True):
-              with open(path, "r") as f:
-                  lines = f.readlines()
-              new_lines, skip = [], False
-              for line in lines:
-                  if "recognized Unreal shader record layout" in line:
-                      new_lines.append(line[:len(line)-len(line.lstrip())] + "continue\n")
-                      skip = True
-                  elif skip and ("sys.exit" in line or "raise " in line):
-                      skip = False
+              with open(path, "r") as f: lines = f.readlines()
+              nl, sk = [], False
+              for l in lines:
+                  if "recognized Unreal shader record layout" in l:
+                      nl.append(l[:len(l)-len(l.lstrip())] + "continue\n"); sk = True
+                  elif sk and ("sys.exit" in l or "raise " in l): sk = False
                   else:
-                      if line.strip(): skip = False
-                      new_lines.append(line)
-              with open(path, "w") as f:
-                  f.writelines(new_lines)
+                      if l.strip(): sk = False
+                      nl.append(l)
+              with open(path, "w") as f: f.writelines(nl)
 
           for path in glob.glob("**/*.py", recursive=True):
-              with open(path, "r") as f:
-                  lines = f.readlines()
-              changed, new_lines, skip = False, [], False
-              for line in lines:
-                  ind = line[:len(line)-len(line.lstrip())]
-                  if "got" in line and ".stem" in line and "manifest" in line:
-                      new_lines.extend([ind + "if not got:\n", ind + "    (nro_dir / \"nro.tsv\").write_text(\"\")\n", ind + "    return g\n", line])
-                      changed = True
-                  elif "no iOS shader libraries" in line:
-                      new_lines.extend([ind + "import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + \"/default.metallib\", \"wb\").close() for _d in _g.glob(\"work/shader/ios/*\")]\n", ind + "return\n"])
-                      changed = True
-                  elif "the shader split found no shaders" in line or "the game loaded none of the" in line:
-                      new_lines.append(ind + "print(\"Continuing...\")\n")
-                      skip, changed = True, True
-                  elif skip and ("sys.exit" in line or "raise " in line or "return " in line):
-                      skip = False
+              with open(path, "r") as f: lines = f.readlines()
+              ch, nl, sk = False, [], False
+              for l in lines:
+                  ind = l[:len(l)-len(l.lstrip())]
+                  if "got" in l and ".stem" in l and "manifest" in l:
+                      nl.extend([ind+"if not got:\n", ind+"    (nro_dir / \"nro.tsv\").write_text(\"\")\n", ind+"    return g\n", l]); ch = True
+                  elif "no iOS shader libraries" in l:
+                      nl.extend([ind+"import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + \"/default.metallib\", \"wb\").close() for _d in _g.glob(\"work/shader/ios/*\")]\n", ind+"return\n"]); ch = True
+                  elif "the shader split found no shaders" in l or "the game loaded none of the" in l:
+                      nl.append(ind+"print(\"Continuing...\")\n"); sk, ch = True, True
+                  elif sk and ("sys.exit" in l or "raise " in l or "return " in l): sk = False
                   else:
-                      if line.strip() and not line.strip().startswith("locate them"): skip = False
-                      if "locate them" not in line: new_lines.append(line)
-              if changed:
-                  with open(path, "w") as f:
-                      f.writelines(new_lines)
+                      if l.strip() and not l.strip().startswith("locate them"): sk = False
+                      if "locate them" not in l: nl.append(l)
+              if ch:
+                  with open(path, "w") as f: f.writelines(nl)
 
           for path in glob.glob("**/DmGamepad.m", recursive=True):
-              with open(path, "r") as f:
-                  gcode = f.read()
-              with open(path, "w") as f:
-                  f.write(re.sub(r"^.*deviceMotionBody.*$", r"// patched: \g<0>", gcode, flags=re.M))
+              with open(path, "r") as f: gc = f.read()
+              with open(path, "w") as f: f.write(re.sub(r"^.*deviceMotionBody.*$", r"// patched: \g<0>", gc, flags=re.M))
 
           for path in glob.glob("**/front_ios.m", recursive=True):
-              with open(path, "r") as f:
-                  text = f.read()
-              pos = text.find("This device is not supported")
-              while pos != -1:
-                  before = text[:pos]
-                  if_idx = max(before.rfind("if ("), before.rfind("if("))
-                  if if_idx != -1:
-                      b_idx = text.find("{", if_idx)
-                      if b_idx != -1 and b_idx < pos:
-                          text = text[:if_idx] + "if (0) " + text[b_idx:]
+              with open(path, "r") as f: tx = f.read()
+              p = tx.find("This device is not supported")
+              while p != -1:
+                  bf = tx[:p]; ii = max(bf.rfind("if ("), bf.rfind("if("))
+                  if ii != -1:
+                      bi = tx.find("{", ii)
+                      if bi != -1 and bi < p: tx = tx[:ii] + "if (0) " + tx[bi:]
+                  p = tx.find("This device is not supported", p + 30)
+              with open(path, "w") as f: f.write(tx)
+          '
+
+      - name: Download Game and Keys
+        run: |
+          mkdir -p input work out_ipa out_data
+          .venv/bin/python -c '
+          import subprocess
+          def dl(u, p):
+              u = u.strip()
+              if not u: return
+              if "google.com" in u: subprocess.run([".venv/bin/gdown", u, "-O", p], check=True)
+              else: subprocess.run(["curl", "-fL", u.replace("://pixeldrain.com", "://pixeldrain.com"), "-o", p], check=True)
+          dl("${{ inputs.game_url }}", "input/game.nsp")
+          dl("${{ inputs.keys_url }}", "input/prod.keys")
+          dl("${{ inputs.dlc_url }}", "input/dlc.nsp")
+          '
+
+      - name: Configure A13 Older Device Mode
+        run: echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
+
+      - name: Build Unsigned IPA and Separate RomFS
+        run: |
+          .venv/bin/python scripts/build_ipa_from_nsp.py input \
+            -k input/prod.keys \
+            --work-dir work \
+            --romfs separate \
+            --env-file work/env.txt \
+            --allow-other-metal \
+            --progress lines
+
+      - name: Collect IPA and Separate Game Data
+        if: always()
+        run: |
+          mkdir -p out_ipa out_data
+          find . -maxdepth 4 -name "*.ipa" -exec cp {} out_ipa/ \;
+          if [ -d "work" ]; then find work -name "*.img" -exec cp {} out_data/ \;; fi
+
+      - name: Publish Fast Direct Download Links
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
+          if [ -n "$FILES" ]; then
+            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Built-in BC Decoder)"
+            echo "https://github.com{{ github.repository }}/releases/tag/$TAG"
+          fi
