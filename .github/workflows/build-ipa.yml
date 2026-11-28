@@ -32,28 +32,63 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install gdown requests lz4 "capstone>=5,<6" fonttools zbic nsz "backports.zstd; python_version < '3.14'"
 
-      - name: Download Software BC1-BC7 Decoder
-        run: |
-          git clone --depth 1 https://github.com bcdec_repo
-          cp bcdec_repo/bcdec.h bcdec.h
-
       - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
           python3 -c '
-          import glob, re, os, shutil
+          import glob, re, os
 
-          for path in glob.glob("**/nvn_mtl.m", recursive=True):
-              shutil.copy("bcdec.h", os.path.join(os.path.dirname(path), "bcdec.h"))
-              with open(path, "r") as f:
-                  code = f.read()
-              code = re.sub(r"\bsc\.[a-zA-Z0-9_]+\s*=[^;]+;", "/* patched sc */", code)
-              code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
-              code = code.replace("sc.reactiveMaskTextureUsage", "0")
-              code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
-              bc_helper = """#define BCDEC_IMPLEMENTATION
-          #include "bcdec.h"
-          #include <stdlib.h>
+          bc_decoder_c = """#include <stdlib.h>
           #include <string.h>
+          #include <stdint.h>
+
+          static void dec_bc1_block(const uint8_t *src, uint8_t *dst) {
+              uint16_t c0 = src[0] | (src[1] << 8);
+              uint16_t c1 = src[2] | (src[3] << 8);
+              uint32_t bits = src[4] | (src[5] << 8) | (src[6] << 16) | (src[7] << 24);
+              uint8_t col[4][4];
+              col[0][0] = ((c0 >> 11) & 31) * 255 / 31;
+              col[0][1] = ((c0 >> 5) & 63) * 255 / 63;
+              col[0][2] = (c0 & 31) * 255 / 31;
+              col[0][3] = 255;
+              col[1][0] = ((c1 >> 11) & 31) * 255 / 31;
+              col[1][1] = ((c1 >> 5) & 63) * 255 / 63;
+              col[1][2] = (c1 & 31) * 255 / 31;
+              col[1][3] = 255;
+              if (c0 > c1) {
+                  for (int i = 0; i < 3; i++) {
+                      col[2][i] = (2 * col[0][i] + col[1][i]) / 3;
+                      col[3][i] = (col[0][i] + 2 * col[1][i]) / 3;
+                  }
+                  col[2][3] = 255; col[3][3] = 255;
+              } else {
+                  for (int i = 0; i < 3; i++) {
+                      col[2][i] = (col[0][i] + col[1][i]) / 2;
+                      col[3][i] = 0;
+                  }
+                  col[2][3] = 255; col[3][3] = 0;
+              }
+              for (int i = 0; i < 16; i++) {
+                  uint8_t idx = (bits >> (i * 2)) & 3;
+                  memcpy(dst + i * 4, col[idx], 4);
+              }
+          }
+
+          static void dec_bc3_block(const uint8_t *src, uint8_t *dst) {
+              uint8_t a[8];
+              a[0] = src[0]; a[1] = src[1];
+              if (a[0] > a[1]) {
+                  for (int i = 1; i <= 6; i++) a[i + 1] = ((7 - i) * a[0] + i * a[1]) / 7;
+              } else {
+                  for (int i = 1; i <= 4; i++) a[i + 1] = ((5 - i) * a[0] + i * a[1]) / 5;
+                  a[6] = 0; a[7] = 255;
+              }
+              uint64_t abits = 0;
+              for (int i = 0; i < 6; i++) abits |= ((uint64_t)src[2 + i]) << (i * 8);
+              dec_bc1_block(src + 8, dst);
+              for (int i = 0; i < 16; i++) {
+                  dst[i * 4 + 3] = a[(abits >> (i * 3)) & 7];
+              }
+          }
 
           static void a13_upload_texture(id<MTLTexture> into, int w, int hh, NSUInteger k, NSUInteger y, const uint8_t *buf, size_t pitch, size_t rows) {
               if (!into || !buf || w <= 0 || hh <= 0) return;
@@ -67,9 +102,10 @@ jobs:
                       for (int by = 0; by < bh; by++) {
                           for (int bx = 0; bx < bw; bx++) {
                               const uint8_t *src_blk = buf + (size_t)by * pitch + (size_t)bx * bpb;
-                              uint8_t tmp[64] = {0};
-                              if (bpb == 8) bcdec_bc1(src_blk, tmp, 16);
-                              else if (bpb == 16) bcdec_bc7(src_blk, tmp, 16);
+                              uint8_t tmp[64];
+                              memset(tmp, 255, sizeof(tmp));
+                              if (bpb == 8) dec_bc1_block(src_blk, tmp);
+                              else if (bpb == 16) dec_bc3_block(src_blk, tmp);
                               for (int py = 0; py < 4; py++) {
                                   int dy = by * 4 + py;
                                   if (dy >= hh) break;
@@ -86,10 +122,19 @@ jobs:
               [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
           }
           """
-              code = bc_helper + "\n" + code
+
+          for path in glob.glob("**/nvn_mtl.m", recursive=True):
+              with open(path, "r") as f:
+                  code = f.read()
+              code = re.sub(r"\bsc\.[a-zA-Z0-9_]+\s*=[^;]+;", "/* patched sc */", code)
+              code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
+              code = code.replace("sc.reactiveMaskTextureUsage", "0")
+              code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
+              code = bc_decoder_c + "\n" + code
               code = re.sub(r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];", "a13_upload_texture(into, w, hh, k, y, buf, pitch, rows);", code)
               with open(path, "w") as f:
                   f.write(code)
+              print("Injected built-in A13 BC decoder into:", path)
 
           for path in glob.glob("**/nvn_fmt_mtl.c", recursive=True):
               with open(path, "r") as f:
@@ -158,53 +203,3 @@ jobs:
                       b_idx = text.find("{", if_idx)
                       if b_idx != -1 and b_idx < pos:
                           text = text[:if_idx] + "if (0) " + text[b_idx:]
-                  pos = text.find("This device is not supported", pos + 30)
-              with open(path, "w") as f:
-                  f.write(text)
-          '
-
-      - name: Download Game and Keys
-        run: |
-          mkdir -p input work out_ipa out_data
-          .venv/bin/python -c '
-          import subprocess
-          def dl(u, p):
-              u = u.strip()
-              if not u: return
-              if "google.com" in u: subprocess.run([".venv/bin/gdown", u, "-O", p], check=True)
-              else: subprocess.run(["curl", "-fL", u.replace("://pixeldrain.com", "://pixeldrain.com"), "-o", p], check=True)
-          dl("${{ inputs.game_url }}", "input/game.nsp")
-          dl("${{ inputs.keys_url }}", "input/prod.keys")
-          dl("${{ inputs.dlc_url }}", "input/dlc.nsp")
-          '
-
-      - name: Configure A13 Older Device Mode
-        run: echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
-
-      - name: Build Unsigned IPA and Separate RomFS
-        run: |
-          .venv/bin/python scripts/build_ipa_from_nsp.py input \
-            -k input/prod.keys \
-            --work-dir work \
-            --romfs separate \
-            --env-file work/env.txt \
-            --allow-other-metal \
-            --progress lines
-
-      - name: Collect IPA and Separate Game Data
-        if: always()
-        run: |
-          find . -maxdepth 4 -name "*.ipa" -exec cp {} out_ipa/ \;
-          find work -name "*.img" -exec cp {} out_data/ \;
-
-      - name: Publish Fast Direct Download Links
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="build-${{ github.run_number }}"
-          FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
-          if [ -n "$FILES" ]; then
-            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Software BC Decoder)"
-            echo "https://github.com{{ github.repository }}/releases/tag/$TAG"
-          fi
