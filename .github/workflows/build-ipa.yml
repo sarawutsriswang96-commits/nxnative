@@ -36,7 +36,6 @@ jobs:
         run: |
           git clone --depth 1 https://github.com bcdec_repo
           cp bcdec_repo/bcdec.h bcdec.h
-          ls -lh bcdec.h
 
       - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
@@ -44,16 +43,13 @@ jobs:
           import glob, re, os, shutil
 
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
-              nvn_dir = os.path.dirname(path)
-              shutil.copy("bcdec.h", os.path.join(nvn_dir, "bcdec.h"))
+              shutil.copy("bcdec.h", os.path.join(os.path.dirname(path), "bcdec.h"))
               with open(path, "r") as f:
                   code = f.read()
-
               code = re.sub(r"\bsc\.[a-zA-Z0-9_]+\s*=[^;]+;", "/* patched sc */", code)
               code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
-
               bc_helper = """#define BCDEC_IMPLEMENTATION
           #include "bcdec.h"
           #include <stdlib.h>
@@ -64,27 +60,21 @@ jobs:
               MTLPixelFormat pf = into.pixelFormat;
               size_t rgba_pitch = (size_t)w * 4;
               if ((pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB) && pitch < rgba_pitch && rows > 0) {
-                  int bw = (w + 3) / 4;
-                  int bh = (hh + 3) / 4;
+                  int bw = (w + 3) / 4, bh = (hh + 3) / 4;
                   size_t bpb = (bw > 0) ? (pitch / (size_t)bw) : 0;
                   uint8_t *rgba = (uint8_t *)calloc((size_t)hh, rgba_pitch);
                   if (rgba) {
                       for (int by = 0; by < bh; by++) {
                           for (int bx = 0; bx < bw; bx++) {
                               const uint8_t *src_blk = buf + (size_t)by * pitch + (size_t)bx * bpb;
-                              uint8_t tmp[16 * 4] = {0};
-                              if (bpb == 8) {
-                                  bcdec_bc1(src_blk, tmp, 4 * 4);
-                              } else if (bpb == 16) {
-                                  bcdec_bc7(src_blk, tmp, 4 * 4);
-                              }
+                              uint8_t tmp[64] = {0};
+                              if (bpb == 8) bcdec_bc1(src_blk, tmp, 16);
+                              else if (bpb == 16) bcdec_bc7(src_blk, tmp, 16);
                               for (int py = 0; py < 4; py++) {
                                   int dy = by * 4 + py;
                                   if (dy >= hh) break;
-                                  int copy_w = (w - bx * 4 < 4) ? (w - bx * 4) : 4;
-                                  if (copy_w > 0) {
-                                      memcpy(rgba + (size_t)dy * rgba_pitch + (size_t)(bx * 4) * 4, tmp + py * 16, (size_t)copy_w * 4);
-                                  }
+                                  int cw = (w - bx * 4 < 4) ? (w - bx * 4) : 4;
+                                  if (cw > 0) memcpy(rgba + (size_t)dy * rgba_pitch + (size_t)(bx * 4) * 4, tmp + py * 16, (size_t)cw * 4);
                               }
                           }
                       }
@@ -97,11 +87,7 @@ jobs:
           }
           """
               code = bc_helper + "\n" + code
-              code = re.sub(
-                  r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];",
-                  "a13_upload_texture(into, w, hh, k, y, buf, pitch, rows);",
-                  code
-              )
+              code = re.sub(r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];", "a13_upload_texture(into, w, hh, k, y, buf, pitch, rows);", code)
               with open(path, "w") as f:
                   f.write(code)
 
@@ -109,8 +95,7 @@ jobs:
               with open(path, "r") as f:
                   fcode = f.read()
               for fmt in ("BC1", "BC2", "BC3", "BC4_U", "BC4_S", "BC5_U", "BC5_S", "BC6H_F", "BC6H_UF", "BC7"):
-                  fcode = fcode.replace(f"X({fmt})", "X(RGBA8Unorm)")
-                  fcode = fcode.replace(f"E({fmt})", "E(RGBA8Unorm)")
+                  fcode = fcode.replace(f"X({fmt})", "X(RGBA8Unorm)").replace(f"E({fmt})", "E(RGBA8Unorm)")
               for sfmt in ("BC1_sRGB", "BC2_sRGB", "BC3_sRGB", "BC7_sRGB"):
                   fcode = fcode.replace(f"E({sfmt})", "E(RGBA8Unorm_sRGB)")
               with open(path, "w") as f:
@@ -119,19 +104,15 @@ jobs:
           for path in glob.glob("**/shader_split.py", recursive=True):
               with open(path, "r") as f:
                   lines = f.readlines()
-              new_lines = []
-              skip_next_exit = False
+              new_lines, skip = [], False
               for line in lines:
                   if "recognized Unreal shader record layout" in line:
-                      indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + "continue\n")
-                      skip_next_exit = True
-                  elif skip_next_exit and ("sys.exit" in line or "raise " in line):
-                      skip_next_exit = False
-                      continue
+                      new_lines.append(line[:len(line)-len(line.lstrip())] + "continue\n")
+                      skip = True
+                  elif skip and ("sys.exit" in line or "raise " in line):
+                      skip = False
                   else:
-                      if line.strip() != "":
-                          skip_next_exit = False
+                      if line.strip(): skip = False
                       new_lines.append(line)
               with open(path, "w") as f:
                   f.writelines(new_lines)
@@ -139,37 +120,23 @@ jobs:
           for path in glob.glob("**/*.py", recursive=True):
               with open(path, "r") as f:
                   lines = f.readlines()
-              changed = False
-              new_lines = []
-              skip_exit = False
+              changed, new_lines, skip = False, [], False
               for line in lines:
+                  ind = line[:len(line)-len(line.lstrip())]
                   if "got" in line and ".stem" in line and "manifest" in line:
-                      indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + "if not got:\n")
-                      new_lines.append(indent + "    (nro_dir / \"nro.tsv\").write_text(\"\")\n")
-                      new_lines.append(indent + "    return g\n")
-                      new_lines.append(line)
+                      new_lines.extend([ind + "if not got:\n", ind + "    (nro_dir / \"nro.tsv\").write_text(\"\")\n", ind + "    return g\n", line])
                       changed = True
                   elif "no iOS shader libraries" in line:
-                      indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + "import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + \"/default.metallib\", \"wb\").close() for _d in _g.glob(\"work/shader/ios/*\")]\n")
-                      new_lines.append(indent + "return\n")
+                      new_lines.extend([ind + "import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + \"/default.metallib\", \"wb\").close() for _d in _g.glob(\"work/shader/ios/*\")]\n", ind + "return\n"])
                       changed = True
-                  elif ("the shader split found no shaders" in line or 
-                      "the game loaded none of the" in line):
-                      indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + "print(\"Continuing build...\")\n")
-                      skip_exit = True
-                      changed = True
-                  elif skip_exit and ("sys.exit" in line or "raise " in line or "return " in line):
-                      skip_exit = False
-                      continue
+                  elif "the shader split found no shaders" in line or "the game loaded none of the" in line:
+                      new_lines.append(ind + "print(\"Continuing...\")\n")
+                      skip, changed = True, True
+                  elif skip and ("sys.exit" in line or "raise " in line or "return " in line):
+                      skip = False
                   else:
-                      if line.strip() != "" and not line.strip().startswith("locate them"):
-                          skip_exit = False
-                      if "locate them" in line:
-                          continue
-                      new_lines.append(line)
+                      if line.strip() and not line.strip().startswith("locate them"): skip = False
+                      if "locate them" not in line: new_lines.append(line)
               if changed:
                   with open(path, "w") as f:
                       f.writelines(new_lines)
@@ -177,9 +144,8 @@ jobs:
           for path in glob.glob("**/DmGamepad.m", recursive=True):
               with open(path, "r") as f:
                   gcode = f.read()
-              gcode = re.sub(r"^.*deviceMotionBody.*$", r"// patched: \g<0>", gcode, flags=re.M)
               with open(path, "w") as f:
-                  f.write(gcode)
+                  f.write(re.sub(r"^.*deviceMotionBody.*$", r"// patched: \g<0>", gcode, flags=re.M))
 
           for path in glob.glob("**/front_ios.m", recursive=True):
               with open(path, "r") as f:
@@ -189,9 +155,9 @@ jobs:
                   before = text[:pos]
                   if_idx = max(before.rfind("if ("), before.rfind("if("))
                   if if_idx != -1:
-                      brace_idx = text.find("{", if_idx)
-                      if brace_idx != -1 and brace_idx < pos:
-                          text = text[:if_idx] + "if (0) " + text[brace_idx:]
+                      b_idx = text.find("{", if_idx)
+                      if b_idx != -1 and b_idx < pos:
+                          text = text[:if_idx] + "if (0) " + text[b_idx:]
                   pos = text.find("This device is not supported", pos + 30)
               with open(path, "w") as f:
                   f.write(text)
@@ -202,16 +168,43 @@ jobs:
           mkdir -p input work out_ipa out_data
           .venv/bin/python -c '
           import subprocess
+          def dl(u, p):
+              u = u.strip()
+              if not u: return
+              if "google.com" in u: subprocess.run([".venv/bin/gdown", u, "-O", p], check=True)
+              else: subprocess.run(["curl", "-fL", u.replace("://pixeldrain.com", "://pixeldrain.com"), "-o", p], check=True)
+          dl("${{ inputs.game_url }}", "input/game.nsp")
+          dl("${{ inputs.keys_url }}", "input/prod.keys")
+          dl("${{ inputs.dlc_url }}", "input/dlc.nsp")
+          '
 
-          def download(url, out_path):
-              url = url.strip()
-              if not url:
-                  return
-              if "google.com" in url:
-                  subprocess.run([".venv/bin/gdown", url, "-O", out_path], check=True)
-              else:
-                  if "://pixeldrain.com" in url:
-                      url = url.replace("://pixeldrain.com", "://pixeldrain.com")
-                  subprocess.run(["curl", "-fL", url, "-o", out_path], check=True)
+      - name: Configure A13 Older Device Mode
+        run: echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
 
-          download("${{ inputs.game_url }}", "input/game.nsp")
+      - name: Build Unsigned IPA and Separate RomFS
+        run: |
+          .venv/bin/python scripts/build_ipa_from_nsp.py input \
+            -k input/prod.keys \
+            --work-dir work \
+            --romfs separate \
+            --env-file work/env.txt \
+            --allow-other-metal \
+            --progress lines
+
+      - name: Collect IPA and Separate Game Data
+        if: always()
+        run: |
+          find . -maxdepth 4 -name "*.ipa" -exec cp {} out_ipa/ \;
+          find work -name "*.img" -exec cp {} out_data/ \;
+
+      - name: Publish Fast Direct Download Links
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
+          if [ -n "$FILES" ]; then
+            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Software BC Decoder)"
+            echo "https://github.com{{ github.repository }}/releases/tag/$TAG"
+          fi
