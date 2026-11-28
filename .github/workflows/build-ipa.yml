@@ -74,6 +74,7 @@ jobs:
                   ii = max(tx[:pos].rfind("if ("), tx[:pos].rfind("if(")); bi = tx.find("{", ii) if ii != -1 else -1
                   if ii != -1 and bi != -1 and bi < pos: tx = tx[:ii] + "if (0) " + tx[bi:]
                   pos = tx.find("This device is not supported", pos + 30)
+              tx += "\n__attribute__((weak)) bool dm_gamepad_active(void) { return false; }\n__attribute__((weak)) void dm_gamepad_arrange(void) {}\n__attribute__((weak)) void dm_gamepad_opmode_changed(void) {}\n"
               open(p, "w").write(tx)
           '
       - name: Download & Build
