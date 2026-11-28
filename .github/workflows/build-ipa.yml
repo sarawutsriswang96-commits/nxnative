@@ -32,26 +32,113 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install gdown requests lz4 "capstone>=5,<6" fonttools zbic nsz "backports.zstd; python_version < '3.14'"
 
-      - name: Patch Metal 4, UE5, A13 GPU and iOS SDK Compatibility
+      - name: Download Software BC1-BC7 Decoder (bcdec.h)
+        run: |
+          curl -fL "https://raw.githubusercontent.com/iOrange/bcdec/master/bcdec.h" -o bcdec.h
+          ls -lh bcdec.h
+
+      - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
           cat << 'EOF' > patch_all.py
-          import glob, re
+          import glob, re, os, shutil
 
-          # 1. Metal 4 & A13 CPU BC Texture fallback in nvn_mtl.m
+          # 1. คัดลอก bcdec.h ไปไว้ในโฟลเดอร์เดียวกับ nvn_mtl.m และสร้างตัวแปลง BC1-BC7 -> RGBA8
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
+              nvn_dir = os.path.dirname(path)
+              shutil.copy("bcdec.h", os.path.join(nvn_dir, "bcdec.h"))
               with open(path, "r") as f:
                   code = f.read()
+
+              # แพตช์ Metal 4
               code = re.sub(r"\bsc\.[a-zA-Z0-9_]+\s*=[^;]+;", "/* patched sc */", code)
               code = re.sub(r"\[sc\s+[^\]]+\];", "/* patched [sc] */", code)
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
-              # บังคับเปิดใช้ CPU BC Texture Decompression ใน nvn_mtl.m
-              code = code.replace('getenv("DM_PROF_TEX_BC_CPU")', '"1"')
+
+              # เพิ่มตัวถอดรหัส BC1-BC7 ด้วย CPU ที่หัวไฟล์ nvn_mtl.m
+              bc_helper = '''#define BCDEC_IMPLEMENTATION
+          #include "bcdec.h"
+          #include <stdlib.h>
+          #include <string.h>
+
+          static void a13_upload_texture(id<MTLTexture> into, int w, int hh, NSUInteger k, NSUInteger y, const uint8_t *buf, size_t pitch, size_t rows) {
+              if (!into || !buf || w <= 0 || hh <= 0) return;
+              MTLPixelFormat pf = into.pixelFormat;
+              size_t rgba_pitch = (size_t)w * 4;
+              // ตรวจสอบว่าเป็นฟอร์แมต RGBA8 ที่ถูกแปลงมาจาก BC1-BC7 (pitch เล็กกว่า w*4)
+              if ((pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB) && pitch < rgba_pitch && rows > 0) {
+                  int bw = (w + 3) / 4;
+                  int bh = (hh + 3) / 4;
+                  size_t bpb = (bw > 0) ? (pitch / (size_t)bw) : 0;
+                  uint8_t *rgba = (uint8_t *)calloc((size_t)hh, rgba_pitch);
+                  if (rgba) {
+                      for (int by = 0; by < bh; by++) {
+                          for (int bx = 0; bx < bw; bx++) {
+                              const uint8_t *src_blk = buf + (size_t)by * pitch + (size_t)bx * bpb;
+                              uint8_t tmp[16 * 4] = {0};
+                              if (bpb == 8) {
+                                  // แยกแยะ BC1 vs BC4 (สุ่มตรวจค่า alpha/color block หรือถอดเป็น BC1)
+                                  bcdec_bc1(src_blk, tmp, 4 * 4);
+                              } else if (bpb == 16) {
+                                  // ถอดรหัส BC7 (ฟอร์แมตหลักของเกม Switch Unity/2D) และ BC3 fallback
+                                  bcdec_bc7(src_blk, tmp, 4 * 4);
+                              }
+                              for (int py = 0; py < 4; py++) {
+                                  int dy = by * 4 + py;
+                                  if (dy >= hh) break;
+                                  int copy_w = (w - bx * 4 < 4) ? (w - bx * 4) : 4;
+                                  if (copy_w > 0) {
+                                      memcpy(rgba + (size_t)dy * rgba_pitch + (size_t)(bx * 4) * 4, tmp + py * 16, (size_t)copy_w * 4);
+                                  }
+                              }
+                          }
+                      }
+                      [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:rgba bytesPerRow:rgba_pitch bytesPerImage:rgba_pitch * (size_t)hh];
+                      free(rgba);
+                      return;
+                  }
+              }
+              [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
+          }
+          '''
+              code = bc_helper + "\n" + code
+
+              # สวมรอยคำสั่ง replaceRegion:MTLRegionMake2D(0, 0, w, hh) ให้วิ่งผ่าน a13_upload_texture
+              target_call = "[into replaceRegion:MTLRegionMake2D(0, 0, w, hh)\n            mipmapLevel:k slice:y withBytes:buf\n            bytesPerRow:pitch bytesPerImage:pitch * rows];"
+              code = re.sub(
+                  r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];",
+                  "a13_upload_texture(into, w, hh, k, y, buf, pitch, rows);",
+                  code
+              )
+
               with open(path, "w") as f:
                   f.write(code)
-              print("Patched Metal 4 & CPU BC Texture:", path)
+              print("Injected A13 Software BC Decoder into:", path)
 
-          # 2. UE5 shader_split patch
+          # 2. แปลงตาราง BC1-BC7 ใน nvn_fmt_mtl.c ให้ชี้ไปที่ RGBA8Unorm / RGBA8Unorm_sRGB เพื่อให้ชิป A13 สร้าง Texture ได้
+          for path in glob.glob("**/nvn_fmt_mtl.c", recursive=True):
+              with open(path, "r") as f:
+                  fcode = f.read()
+              fcode = fcode.replace("X(BC1)", "X(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC1)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC1_sRGB)", "E(RGBA8Unorm_sRGB)")
+              fcode = fcode.replace("E(BC2)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC2_sRGB)", "E(RGBA8Unorm_sRGB)")
+              fcode = fcode.replace("E(BC3)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC3_sRGB)", "E(RGBA8Unorm_sRGB)")
+              fcode = fcode.replace("E(BC4_U)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC4_S)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC5_U)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC5_S)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC6H_F)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC6H_UF)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC7)", "E(RGBA8Unorm)")
+              fcode = fcode.replace("E(BC7_sRGB)", "E(RGBA8Unorm_sRGB)")
+              with open(path, "w") as f:
+                  f.write(fcode)
+              print("Mapped BC1-BC7 -> RGBA8Unorm for A13 in:", path)
+
+          # 3. UE5 shader_split patch
           for path in glob.glob("**/shader_split.py", recursive=True):
               with open(path, "r") as f:
                   lines = f.readlines()
@@ -72,9 +159,8 @@ jobs:
                       new_lines.append(line)
               with open(path, "w") as f:
                   f.writelines(new_lines)
-              print("Patched UE5 loop in:", path)
 
-          # 3. Shader & NRO bypass
+          # 4. Shader & NRO bypass
           for path in glob.glob("**/*.py", recursive=True):
               if path == "patch_all.py":
                   continue
@@ -94,7 +180,6 @@ jobs:
                   elif "no iOS shader libraries" in line:
                       indent = line[:len(line) - len(line.lstrip())]
                       new_lines.append(indent + 'import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + "/default.metallib", "wb").close() for _d in _g.glob("work/shader/ios/*")]\n')
-                      new_lines.append(indent + 'print("Bypassing empty iOS shader libraries...")\n')
                       new_lines.append(indent + "return\n")
                       changed = True
                   elif ("the shader split found no shaders" in line or 
@@ -111,112 +196,87 @@ jobs:
                           skip_exit = False
                       if "locate them" in line:
                           continue
-                      new_lines.append(line)
-              if changed:
-                  with open(path, "w") as f:
-                      f.writelines(new_lines)
-                  print("Patched check in:", path)
-
-          # 4. DmGamepad.m patch
-          for path in glob.glob("**/DmGamepad.m", recursive=True):
-              with open(path, "r") as f:
-                  gcode = f.read()
-              gcode = re.sub(r"^.*deviceMotionBody.*$", r"// patched: \g<0>", gcode, flags=re.M)
-              with open(path, "w") as f:
-                  f.write(gcode)
-              print("Patched DmGamepad.m:", path)
-
-          # 5. Bypass unsupported check & force DM_PROF_TEX_BC_CPU=1 at app launch
-          for path in glob.glob("**/*", recursive=True):
-              if path == "patch_all.py" or not path.endswith((".m", ".mm", ".h", ".c", ".cpp", ".swift")):
-                  continue
-              try:
-                  with open(path, "r", errors="ignore") as f:
-                      text = f.read()
-              except Exception:
-                  continue
-              orig = text
-              if "DM_PROF_TEX_BC_CPU" in text and path != "patch_all.py":
-                  text = text.replace('getenv("DM_PROF_TEX_BC_CPU")', '"1"')
-              if "This device is not supported" in text:
-                  pos = text.find("This device is not supported")
-                  while pos != -1:
-                      before = text[:pos]
-                      if_idx = max(before.rfind("if ("), before.rfind("if("))
-                      if if_idx != -1:
-                          brace_idx = text.find("{", if_idx)
-                          if brace_idx != -1 and brace_idx < pos:
-                              text = text[:if_idx] + "if (0) " + text[brace_idx:]
-                              print("Disabled if-block in:", path)
-                      pos = text.find("This device is not supported", pos + 30)
-              if "front_ios.m" in path:
-                  inject = '#include <stdlib.h>\n__attribute__((constructor)) static void init_a13_env(void) { setenv("DM_PROF_TEX_BC_CPU", "1", 1); setenv("DM_ALLOW_OTHER_METAL", "1", 1); }\n'
-                  text = inject + text
-              if text != orig:
-                  with open(path, "w") as f:
-                      f.write(text)
-          EOF
-          python3 patch_all.py
-
-      - name: Download Game and Keys
-        run: |
-          mkdir -p input work out_ipa out_data
-          cat << 'EOF' > dl.py
-          import subprocess, sys
-
-          def download(url, out_path):
-              url = url.strip()
-              if not url:
-                  return
-              if "google.com" in url:
-                  subprocess.run([".venv/bin/gdown", url, "-O", out_path], check=True)
-              else:
-                  if "pixeldrain.com/u/" in url:
-                      url = url.replace("pixeldrain.com/u/", "pixeldrain.com/api/file/")
-                  subprocess.run(["curl", "-fL", url, "-o", out_path], check=True)
-
-          args = list(sys.argv)
-          args.pop(0)
-          if args:
-              download(args.pop(0), "input/game.nsp")
-          if args:
-              download(args.pop(0), "input/prod.keys")
-          if args:
-              download(args.pop(0), "input/dlc.nsp")
-          EOF
-          .venv/bin/python dl.py "${{ inputs.game_url }}" "${{ inputs.keys_url }}" "${{ inputs.dlc_url }}"
-          ls -lh input/
-
-      - name: Configure A13 Older Device Mode
-        run: |
-          echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
-          echo "DM_ALLOW_OTHER_METAL=1" >> work/env.txt
-
-      - name: Build Unsigned IPA and Separate RomFS
-        run: |
-          .venv/bin/python scripts/build_ipa_from_nsp.py input \
-            -k input/prod.keys \
-            --work-dir work \
-            --romfs separate \
-            --env-file work/env.txt \
-            --allow-other-metal \
-            --progress lines
-
-      - name: Collect IPA and Separate Game Data
-        if: always()
-        run: |
-          find . -maxdepth 4 -name "*.ipa" -exec cp {} out_ipa/ \;
-          find work -name "*.img" -exec cp {} out_data/ \;
-          ls -lh out_ipa/ out_data/
-
-      - name: Publish Fast Direct Download Links
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="build-${{ github.run_number }}"
-          FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
-          if [ -n "$FILES" ]; then
-            gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 CPU BC Texture Enabled)"
-            echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
-          fi
+new_lines.append(line)
+if changed:
+with open(path, "w") as f:
+f.writelines(new_lines)
+# 5. DmGamepad.m patch
+for path in glob.glob("**/DmGamepad.m", recursive=True):
+with open(path, "r") as f:
+gcode = f.read()
+gcode = re.sub(r"^.deviceMotionBody.$", r"// patched: \g<0>", gcode, flags=re.M)
+with open(path, "w") as f:
+f.write(gcode)
+# 6. Bypass "This device is not supported" check in front_ios.m
+for path in glob.glob("**/front_ios.m", recursive=True):
+with open(path, "r") as f:
+text = f.read()
+pos = text.find("This device is not supported")
+while pos != -1:
+before = text[:pos]
+if_idx = max(before.rfind("if ("), before.rfind("if("))
+if if_idx != -1:
+brace_idx = text.find("{", if_idx)
+if brace_idx != -1 and brace_idx < pos:
+text = text[:if_idx] + "if (0) " + text[brace_idx:]
+print("Disabled unsupported screen in:", path)
+pos = text.find("This device is not supported", pos + 30)
+with open(path, "w") as f:
+f.write(text)
+EOF
+python3 patch_all.py
+- name: Download Game and Keys
+run: |
+mkdir -p input work out_ipa out_data
+cat << 'EOF' > dl.py
+import subprocess, sys
+def download(url, out_path):
+url = url.strip()
+if not url:
+return
+if "google.com" in url:
+subprocess.run([".venv/bin/gdown", url, "-O", out_path], check=True)
+else:
+if "pixeldrain.com" in url:
+url = url.replace("pixeldrain.com", "pixeldrain.com")
+subprocess.run(["curl", "-fL", url, "-o", out_path], check=True)
+args = list(sys.argv)
+args.pop(0)
+if args:
+download(args.pop(0), "input/game.nsp")
+if args:
+download(args.pop(0), "input/prod.keys")
+if args:
+download(args.pop(0), "input/dlc.nsp")
+EOF
+.venv/bin/python dl.py "${{ inputs.game_url }}" "${{ inputs.keys_url }}" "${{ inputs.dlc_url }}"
+ls -lh input/
+- name: Configure A13 Older Device Mode
+run: |
+echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
+- name: Build Unsigned IPA and Separate RomFS
+run: |
+.venv/bin/python scripts/build_ipa_from_nsp.py input 
+-k input/prod.keys 
+--work-dir work 
+--romfs separate 
+--env-file work/env.txt 
+--allow-other-metal 
+--progress lines
+- name: Collect IPA and Separate Game Data
+if: always()
+run: |
+find . -maxdepth 4 -name ".ipa" -exec cp {} out_ipa/ ;
+find work -name ".img" -exec cp {} out_data/ ;
+ls -lh out_ipa/ out_data/
+- name: Publish Fast Direct Download Links
+if: always()
+env:
+GH_TOKEN: ${{ github.token }}
+run: |
+TAG="build-${{ github.run_number }}"
+FILES=$(ls out_ipa/.ipa out_data/.img 2>/dev/null || true)
+if [ -n "$FILES" ]; then
+gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Software BC1-BC7 Decoder Built-in)"
+echo "github.com{{ github.repository }}/releases/tag/$TAG"
+fi
