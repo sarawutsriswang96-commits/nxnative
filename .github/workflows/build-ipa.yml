@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'Game NSP link (Google Drive or Pixeldrain)'
+        description: 'Game NSP link'
         required: true
         type: string
       keys_url:
@@ -38,7 +38,7 @@ jobs:
 
       - name: Patch Metal 4, UE5, A13 Software BC Decoder and iOS SDK
         run: |
-          cat << 'EOF' > patch_all.py
+          python3 -c '
           import glob, re, os, shutil
 
           for path in glob.glob("**/nvn_mtl.m", recursive=True):
@@ -52,7 +52,7 @@ jobs:
               code = code.replace("sc.reactiveMaskTextureUsage", "0")
               code = re.sub(r"(id<MTL4FXTemporalScaler>\s*sc\s*=[^;]+;)", r"\1 (void)sc;", code)
 
-              bc_helper = '''#define BCDEC_IMPLEMENTATION
+              bc_helper = """#define BCDEC_IMPLEMENTATION
           #include "bcdec.h"
           #include <stdlib.h>
           #include <string.h>
@@ -93,7 +93,7 @@ jobs:
               }
               [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
           }
-          '''
+          """
               code = bc_helper + "\n" + code
               code = re.sub(
                   r"\[into\s+replaceRegion:MTLRegionMake2D\(0,\s*0,\s*w,\s*hh\)\s+mipmapLevel:k\s+slice:y\s+withBytes:buf\s+bytesPerRow:pitch\s+bytesPerImage:pitch\s*\*\s*rows\];",
@@ -135,8 +135,6 @@ jobs:
                   f.writelines(new_lines)
 
           for path in glob.glob("**/*.py", recursive=True):
-              if path == "patch_all.py":
-                  continue
               with open(path, "r") as f:
                   lines = f.readlines()
               changed = False
@@ -146,19 +144,19 @@ jobs:
                   if "got" in line and ".stem" in line and "manifest" in line:
                       indent = line[:len(line) - len(line.lstrip())]
                       new_lines.append(indent + "if not got:\n")
-                      new_lines.append(indent + '    (nro_dir / "nro.tsv").write_text("")\n')
+                      new_lines.append(indent + "    (nro_dir / \"nro.tsv\").write_text(\"\")\n")
                       new_lines.append(indent + "    return g\n")
                       new_lines.append(line)
                       changed = True
                   elif "no iOS shader libraries" in line:
                       indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + 'import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + "/default.metallib", "wb").close() for _d in _g.glob("work/shader/ios/*")]\n')
+                      new_lines.append(indent + "import glob as _g, os as _o; [_o.makedirs(_d, exist_ok=True) or open(_d + \"/default.metallib\", \"wb\").close() for _d in _g.glob(\"work/shader/ios/*\")]\n")
                       new_lines.append(indent + "return\n")
                       changed = True
                   elif ("the shader split found no shaders" in line or 
                       "the game loaded none of the" in line):
                       indent = line[:len(line) - len(line.lstrip())]
-                      new_lines.append(indent + 'print("Continuing build...")\n')
+                      new_lines.append(indent + "print(\"Continuing build...\")\n")
                       skip_exit = True
                       changed = True
                   elif skip_exit and ("sys.exit" in line or "raise " in line or "return " in line):
@@ -195,14 +193,13 @@ jobs:
                   pos = text.find("This device is not supported", pos + 30)
               with open(path, "w") as f:
                   f.write(text)
-          EOF
-          python3 patch_all.py
+          '
 
       - name: Download Game and Keys
         run: |
           mkdir -p input work out_ipa out_data
-          cat << 'EOF' > dl.py
-          import subprocess, sys
+          .venv/bin/python -c '
+          import subprocess
 
           def download(url, out_path):
               url = url.strip()
@@ -213,44 +210,6 @@ jobs:
               else:
                   if "://pixeldrain.com" in url:
                       url = url.replace("://pixeldrain.com", "://pixeldrain.com")
-subprocess.run(["curl", "-fL", url, "-o", out_path], check=True)
-args = list(sys.argv)
-args.pop(0)
-if args:
-download(args.pop(0), "input/game.nsp")
-if args:
-download(args.pop(0), "input/prod.keys")
-if args:
-download(args.pop(0), "input/dlc.nsp")
-EOF
-.venv/bin/python dl.py "${{ inputs.game_url }}" "${{ inputs.keys_url }}" "${{ inputs.dlc_url }}"
-ls -lh input/
-- name: Configure A13 Older Device Mode
-run: |
-echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
-- name: Build Unsigned IPA and Separate RomFS
-run: |
-.venv/bin/python scripts/build_ipa_from_nsp.py input 
--k input/prod.keys 
---work-dir work 
---romfs separate 
---env-file work/env.txt 
---allow-other-metal 
---progress lines
-- name: Collect IPA and Separate Game Data
-if: always()
-run: |
-find . -maxdepth 4 -name ".ipa" -exec cp {} out_ipa/ ;
-find work -name ".img" -exec cp {} out_data/ ;
-ls -lh out_ipa/ out_data/
-- name: Publish Fast Direct Download Links
-if: always()
-env:
-GH_TOKEN: ${{ github.token }}
-run: |
-TAG="build-${{ github.run_number }}"
-FILES=$(ls out_ipa/.ipa out_data/.img 2>/dev/null || true)
-if [ -n "$FILES" ]; then
-gh release create "$TAG" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "Fast direct download for iPhone 11 (A13 Software BC1-BC7 Decoder Built-in)"
-echo "github.com{{ github.repository }}/releases/tag/$TAG"
-fi
+                  subprocess.run(["curl", "-fL", url, "-o", out_path], check=True)
+
+          download("${{ inputs.game_url }}", "input/game.nsp")
