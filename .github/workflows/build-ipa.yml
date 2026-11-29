@@ -108,7 +108,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p out_ipa out_data
-          find . -maxdepth 4 -name "*.ipa" -exec cp {} out_ipa/ \;
-          if [ -d "work" ]; then find work -name "*.img" -exec cp {} out_data/ \;; fi
-          FILES=$(ls out_ipa/*.ipa out_data/*.img 2>/dev/null || true)
-          if [ -n "$FILES" ]; then gh release create "build-${{ github.run_number }}" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "iPhone 11 A13 Build"; fi
+          find . -maxdepth 4 -not -path "./out_ipa/*" -name "*.ipa" -exec cp {} out_ipa/ \;
+          if [ -d "work" ]; then
+            find work -name "*.img" -exec cp {} out_data/ \;
+            for f in out_data/*.img; do
+              if [ -f "$f" ] && [ $(stat -f%z "$f") -gt 1900000000 ]; then
+                split -b 1800m "$f" "${f}.part_"
+                rm "$f"
+              fi
+            done
+          fi
+          FILES=$(ls out_ipa/*.ipa out_data/* 2>/dev/null || true)
+          if [ -n "$FILES" ]; then gh release create "build-${{ github.run_number }}" $FILES --title "Game Build #$GITHUB_RUN_NUMBER" --notes "iPhone 11 A13 Build (Split >2GB)"; fi
