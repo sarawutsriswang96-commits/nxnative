@@ -67,24 +67,15 @@ jobs:
                       if l.strip() and not l.strip().startswith("locate them"): sk=False
                       if "locate them" not in l: nl.append(l)
               if ch: open(p, "w").writelines(nl)
-          for p in glob.glob("**/DmGamepad.m", recursive=True): open(p, "w").write(open(p).read().replace("deviceMotionBody", "self"))
-          seen, stubs = set(), "\n"
-          for hp in glob.glob("**/*.h", recursive=True):
-              for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_ \*\t]+?)\b((?:dm_(?:game)?pad|front_ctrl)_[a-zA-Z0-9_]+)\s*(\([^;]*\))\s*;", open(hp).read()):
-                  ret, fn, args = m.group(1).replace("extern","").strip(), m.group(2), m.group(3).strip()
-                  if fn in seen or "typedef" in ret: continue
-                  seen.add(fn)
-                  body = "" if ret == "void" else ("return nil;" if "*" in ret else "return 0;")
-                  stubs += f"__attribute__((weak)) {ret} {fn}{args} {{ {body} }}\n"
-          for fn, sig in [("dm_gamepad_active","void dm_gamepad_active(void) {}"),("front_ctrl_support","uint32_t front_ctrl_support(void) { return 0; }")]:
-              if fn not in seen: stubs += f"__attribute__((weak)) {sig}\n"
+          for p in glob.glob("**/DmGamepad.m", recursive=True):
+              open(p, "w").write(re.sub(r"^.*deviceMotionBody.*$", r"//\g<0>", open(p).read(), flags=re.M))
           for p in glob.glob("**/front_ios.m", recursive=True):
               tx = open(p).read(); pos = tx.find("This device is not supported")
               while pos != -1:
                   ii = max(tx[:pos].rfind("if ("), tx[:pos].rfind("if(")); bi = tx.find("{", ii) if ii != -1 else -1
                   if ii != -1 and bi != -1 and bi < pos: tx = tx[:ii] + "if (0) " + tx[bi:]
                   pos = tx.find("This device is not supported", pos + 30)
-              open(p, "w").write(tx + stubs)
+              open(p, "w").write(tx)
           '
       - name: Download & Build
         run: |
