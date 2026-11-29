@@ -68,7 +68,7 @@ jobs:
                       if "locate them" not in l: nl.append(l)
               if ch: open(p, "w").writelines(nl)
           for p in glob.glob("**/DmGamepad.m", recursive=True): open(p, "w").write(open(p).read().replace("deviceMotionBody", "self"))
-          stubs = "\n__attribute__((weak)) void dm_gamepad_active(void) {}\n__attribute__((weak)) void dm_gamepad_arrange(UIView *view, DmLayout layout) { (void)view; (void)layout; }\n__attribute__((weak)) void dm_gamepad_opmode_changed(void) {}\n__attribute__((weak)) void dm_gamepad_touch_feedback(void) {}\n"
+          stubs = "\n__attribute__((weak)) void dm_gamepad_active(void) {}\n__attribute__((weak)) void dm_gamepad_arrange(UIView *view, DmLayout layout) { (void)view; (void)layout; }\n__attribute__((weak)) void dm_gamepad_opmode_changed(void) {}\n__attribute__((weak)) void dm_gamepad_touch_feedback(bool on) { (void)on; }\n"
           for p in glob.glob("**/front_ios.m", recursive=True):
               tx = open(p).read(); pos = tx.find("This device is not supported")
               while pos != -1:
