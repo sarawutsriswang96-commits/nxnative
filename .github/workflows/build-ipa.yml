@@ -82,20 +82,23 @@ jobs:
           '
       - name: Download & Build
         run: |
-          mkdir -p input work out_ipa out_data
+          mkdir -p input work out_ipa out_data ~/.switch
           .venv/bin/python -c '
-          import subprocess, os
+          import subprocess, os, shutil
           def dl(u, p):
               u = u.strip()
               if not u: return
               subprocess.run([".venv/bin/gdown", u, "-O", p] if "google.com" in u else ["curl", "-fL", u.replace("://pixeldrain.com", "://pixeldrain.com"), "-o", p], check=True)
-              if p.endswith(".nsz"):
-                  with open(p, "rb") as f: data = f.read(65536)
-                  if b".ncz" in data:
-                      subprocess.run([".venv/bin/nsz", "-D", p, "-o", "input/"], check=True)
-                      os.remove(p)
-                  else: os.rename(p, p[:-4] + ".nsp")
-          dl("${{ inputs.game_url }}", "input/game.nsz"); dl("${{ inputs.keys_url }}", "input/prod.keys"); dl("${{ inputs.dlc_url }}", "input/dlc.nsz")
+          dl("${{ inputs.keys_url }}", "input/prod.keys")
+          shutil.copy("input/prod.keys", os.path.expanduser("~/.switch/prod.keys"))
+          for url, fn in [("${{ inputs.game_url }}", "input/game.nsz"), ("${{ inputs.dlc_url }}", "input/dlc.nsz")]:
+              if not url.strip(): continue
+              dl(url, fn)
+              with open(fn, "rb") as f: data = f.read(65536)
+              if b".ncz" in data:
+                  subprocess.run([".venv/bin/nsz", "-D", fn, "-o", "input/"], check=True)
+                  os.remove(fn)
+              else: os.rename(fn, fn[:-4] + ".nsp")
           '
           echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
           .venv/bin/python scripts/build_ipa_from_nsp.py input -k input/prod.keys --work-dir work --romfs separate --env-file work/env.txt --allow-other-metal --progress lines || { grep -B 2 -A 5 "Undefined symbols\|duplicate symbol\|error:" work/ipa/build/ios/pkg/build.log | tail -n 50; exit 1; }
