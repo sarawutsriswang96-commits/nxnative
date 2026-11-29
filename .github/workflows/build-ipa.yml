@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'Game NSP link'
+        description: 'Game NSP/NSZ link'
         required: true
         type: string
       keys_url:
@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       dlc_url:
-        description: 'DLC link (optional)'
+        description: 'Update/DLC link (optional)'
         required: false
         type: string
 
@@ -68,7 +68,10 @@ jobs:
                       if "locate them" not in l: nl.append(l)
               if ch: open(p, "w").writelines(nl)
           for p in glob.glob("**/DmGamepad.m", recursive=True):
-              open(p, "w").write(re.sub(r"^.*deviceMotionBody.*$", r"//\g<0>", open(p).read(), flags=re.M))
+              gc = open(p).read()
+              gc = re.sub(r"\[[a-zA-Z0-9_]+\.deviceMotionBody[^\]]*\]", "nil", gc)
+              gc = re.sub(r"^.*deviceMotionBody.*$", r"//\g<0>", gc, flags=re.M)
+              open(p, "w").write(gc)
           for p in glob.glob("**/front_ios.m", recursive=True):
               tx = open(p).read(); pos = tx.find("This device is not supported")
               while pos != -1:
@@ -86,6 +89,8 @@ jobs:
               u = u.strip()
               if not u: return
               subprocess.run([".venv/bin/gdown", u, "-O", p] if "google.com" in u else ["curl", "-fL", u.replace("://pixeldrain.com", "://pixeldrain.com"), "-o", p], check=True)
+              with open(p, "rb") as f: hdr = f.read(16)
+              if hdr.startswith(b"NCZSECTN") or b"NCZ" in hdr: import os; os.rename(p, p.replace(".nsp", ".nsz"))
           dl("${{ inputs.game_url }}", "input/game.nsp"); dl("${{ inputs.keys_url }}", "input/prod.keys"); dl("${{ inputs.dlc_url }}", "input/dlc.nsp")
           '
           echo "DM_PROF_TEX_BC_CPU=1" > work/env.txt
