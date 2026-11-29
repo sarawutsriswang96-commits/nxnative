@@ -70,11 +70,11 @@ jobs:
           for p in glob.glob("**/DmGamepad.m", recursive=True): open(p, "w").write(open(p).read().replace("deviceMotionBody", "self"))
           seen, stubs = set(), "\n"
           for hp in glob.glob("**/dm/ios/Sources/*.h", recursive=True):
-              for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_ \*\t]+?\b(dm_gamepad_[a-zA-Z0-9_]+)\s*\([^;]*\))\s*;", open(hp).read(), re.M):
+              for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_ \*\t]+?\b(dm_(?:game)?pad_[a-zA-Z0-9_]+)\s*\([^;]*\))\s*;", open(hp).read(), re.M):
                   sig, fn = m.group(1).strip(), m.group(2)
                   if fn in seen: continue
                   seen.add(fn)
-                  ret = sig.split(fn)[0].strip()
+                  ret = sig.split(fn).strip()
                   body = "" if ret == "void" else ("return nil;" if "*" in ret else "return 0;")
                   stubs += f"__attribute__((weak)) {sig} {{ {body} }}\n"
           for p in glob.glob("**/front_ios.m", recursive=True):
